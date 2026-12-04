@@ -60,6 +60,9 @@
           <button id="clearBtn" class="btn btn-ghost" type="button">清空</button>
         </div>
         <p class="hint" id="loadingHint" hidden>正在用 NumPy 实跑三种跑法，请稍候…</p>
+        <p class="hint">运行按钮与 <code>Ctrl/Cmd+Enter</code> 触发同一份输入时只发一次
+          训练请求。等待回包期间仍可修改词元与参数并提交新试验：旧回包不会覆盖
+          新输入、报告或错误提示；点“清空”会丢弃所有等待中的回包。</p>
       </div>
     </div>
     <div id="alertBox" class="alert" hidden role="alert"></div>

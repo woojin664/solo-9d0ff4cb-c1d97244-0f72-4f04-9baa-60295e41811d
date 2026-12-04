@@ -35,6 +35,37 @@
 
   const SEG_COLORS = 12;
 
+  // 与后端一致的篇数上限（严格校验示例回包能否被后端接受）。
+  const MAX_DOCS = 64;
+
+  // 提交 / 回包状态。runSeq 给每次训练请求编号，只有“最近一次发起的有效试验”
+  // 有权改报告 / 报错 / 运行状态；旧回包一律丢弃。sampleSeq 给每次“取示例”点击
+  // 编号，迟到的示例若已被更新的输入 / 运行 / 清空作废，就不回填也不提交。
+  const state = {
+    inputRev: 0,
+    sampleSeq: 0,
+    runSeq: 0,
+    latestRun: null, // { id, signature, inFlight, controller, promise }
+  };
+
+  function markInputChanged() {
+    state.inputRev += 1;
+  }
+
+  function payloadSignature(payload) {
+    return JSON.stringify([
+      payload.text,
+      payload.cap,
+      payload.vocab_size,
+      payload.lr,
+      payload.seed,
+    ]);
+  }
+
+  function isLatestRun(id) {
+    return state.latestRun !== null && state.latestRun.id === id;
+  }
+
   function escapeHtml(value) {
     return String(value ?? "")
       .replace(/&/g, "&amp;")
@@ -70,10 +101,16 @@
     els.alertBox.textContent = "";
   }
 
-  function setLoading(loading) {
-    els.runBtn.disabled = loading;
-    els.runBtn.textContent = loading ? "正在 NumPy 实跑…" : "▶ 运行对照实验";
-    els.loadingHint.hidden = !loading;
+  function setRunStatus() {
+    const active = state.latestRun;
+    if (active && active.inFlight) {
+      els.loadingHint.hidden = false;
+      els.loadingHint.textContent =
+        `正在用 NumPy 实跑三种跑法（试验 #${active.id}），请稍候…` +
+        `等待期间可继续修改输入或参数并提交新试验，旧回包不会覆盖新结果。`;
+    } else {
+      els.loadingHint.hidden = true;
+    }
   }
 
   function collectPayload() {
@@ -92,6 +129,32 @@
     return resp.json();
   }
 
+  function samplePayload(sample) {
+    return {
+      text: sample.text,
+      cap: Number(sample.cap),
+      vocab_size: Number(sample.vocab_size),
+      lr: Number(sample.lr),
+      seed: Number(sample.seed),
+    };
+  }
+
+  function isCompleteSample(sample) {
+    if (
+      sample === null ||
+      typeof sample !== "object" ||
+      typeof sample.text !== "string" ||
+      sample.text.trim() === ""
+    ) {
+      return false;
+    }
+    const docCount = sample.text.split(/\r?\n/).filter((line) => line.trim() !== "").length;
+    if (docCount < 1 || docCount > MAX_DOCS) return false;
+    return ["cap", "vocab_size", "lr", "seed"].every(
+      (key) => Number.isFinite(Number(sample[key]))
+    );
+  }
+
   function applySample(sample) {
     els.text.value = sample.text;
     els.cap.value = sample.cap;
@@ -101,10 +164,32 @@
     clearAlert();
   }
 
-  function fillSample(kind) {
-    return fetchExample()
-      .then((data) => applySample(kind === "overcap" ? data.overcap_sample : data.sample))
-      .catch((err) => showAlert(`加载示例失败：${err.message}`, "error"));
+  /* 取示例并回填。返回 { seq, payload } 快照；失败 / 数据不完整 / 等待期间
+     用户已改草稿或已点过更新的示例时返回 null，并保留用户当前草稿不动。 */
+  async function fillSample(kind) {
+    const seq = ++state.sampleSeq;
+    const rev = state.inputRev;
+    // 取示例的请求尚未返回时用户又改了草稿 / 点了运行 / 点了清空：这次示例点击
+    // 作废，迟到的示例既不覆盖草稿，也不触发训练请求。
+    const superseded = () => seq !== state.sampleSeq || state.inputRev !== rev;
+    let data;
+    try {
+      data = await fetchExample();
+    } catch (err) {
+      if (!superseded()) {
+        showAlert(`加载示例失败：${err.message}；已保留当前输入草稿。`, "error");
+      }
+      return null;
+    }
+    if (superseded()) return null;
+    const sample = data && data[kind === "overcap" ? "overcap_sample" : "sample"];
+    if (!isCompleteSample(sample)) {
+      showAlert("示例数据不完整（缺少词元语料或运行参数）；已保留当前输入草稿。", "error");
+      return null;
+    }
+    applySample(sample);
+    markInputChanged();
+    return { seq, payload: samplePayload(sample) };
   }
 
   // ------------------------------------------------------------------ render
@@ -336,54 +421,156 @@
     renderScores(data);
     renderEquivalence(data);
     renderBoundary(data);
-    els.results.scrollIntoView({ behavior: "smooth", block: "start" });
-  }
-
-  async function runExperiment() {
-    clearAlert();
-    setLoading(true);
-    try {
-      const resp = await fetch("/api/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(collectPayload()),
-      });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
-        showAlert(data.error || `请求失败（HTTP ${resp.status}）`, "error");
-        els.results.hidden = true;
-        return;
-      }
-      renderResult(data);
-    } catch (err) {
-      showAlert(`请求后端失败：${err.message}。请确认 Flask 服务已启动。`, "error");
-    } finally {
-      setLoading(false);
+    // 有的嵌入式/测试 DOM 不实现 scrollIntoView；滚动只是体验细节，不能因此
+    // 让渲染看起来失败。
+    if (typeof els.results.scrollIntoView === "function") {
+      els.results.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }
 
-  // ------------------------------------------------------------------ events
-  els.runBtn.addEventListener("click", runExperiment);
-  els.sampleBtn.addEventListener("click", () => fillSample("sample"));
-  els.overcapBtn.addEventListener("click", () => {
-    // 超限示例填入后直接运行，让用户立刻看到“调大上限”提示。
-    fillSample("overcap").then(() => runExperiment());
-  });
-  els.clearBtn.addEventListener("click", () => {
+  async function runExperiment(sampleSnapshot) {
+    let payload;
+    if (sampleSnapshot) {
+      // 示例点击交给我们的“预期快照”：若取示例期间用户已改草稿 / 已提交
+      // 新试验 / 已清空，则迟到的示例不得再触发训练请求。
+      if (!sampleSnapshot.seq || sampleSnapshot.seq !== state.sampleSeq) return;
+      payload = sampleSnapshot.payload;
+    } else {
+      payload = collectPayload();
+    }
+    const signature = payloadSignature(payload);
+
+    // 运行按钮与 Ctrl/Cmd+Enter 都走这里：同一份输入仍在跑时只发一次训练请求。
+    if (state.latestRun && state.latestRun.inFlight && state.latestRun.signature === signature) {
+      return state.latestRun.promise;
+    }
+
+    // 新的有效试验取代旧的：中止旧请求，立即清掉旧报告 / 旧提示。
+    // 注意不动 sampleSeq：示例快照的归属由各自的点击顺序决定。
+    if (state.latestRun && state.latestRun.inFlight) {
+      state.latestRun.controller.abort();
+    }
+
+    const id = ++state.runSeq;
+    const controller = new AbortController();
+    const run = { id, signature, inFlight: true, controller, promise: null };
+    state.latestRun = run;
+
+    clearAlert();
+    els.results.hidden = true;
+    setRunStatus();
+
+    run.promise = (async () => {
+      try {
+        const resp = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        const data = await resp.json();
+        // 回包已不属于最近一次有效试验：不改输入、报告、报错或运行状态。
+        if (!isLatestRun(id)) return;
+        if (!resp.ok || !data.ok) {
+          showAlert(data.error || `请求失败（HTTP ${resp.status}）`, "error");
+          els.results.hidden = true;
+          return;
+        }
+        renderResult(data);
+      } catch (err) {
+        if (!isLatestRun(id)) return;
+        if (err && err.name === "AbortError") return; // 已被清空或新试验取代
+        showAlert(`请求后端失败：${err.message}。请确认 Flask 服务已启动。`, "error");
+        els.results.hidden = true;
+      } finally {
+        // 只有最近一次试验有权结束“运行中”状态；旧回包的 finally 直接忽略。
+        if (isLatestRun(id)) {
+          run.inFlight = false;
+          setRunStatus();
+        }
+      }
+    })();
+    return run.promise;
+  }
+
+  function cancelPending() {
+    if (state.latestRun && state.latestRun.inFlight) {
+      state.latestRun.controller.abort();
+    }
+    state.latestRun = null;
+    clearAlert();
+    els.results.hidden = true;
+    setRunStatus();
+  }
+
+  function clearAll() {
     els.text.value = "";
     clearAlert();
     els.results.hidden = true;
+    setRunStatus();
+  }
+
+  // 运行按钮与 Ctrl/Cmd+Enter 都属于“读取当前输入”。若示例请求还在飞，
+  // 让用户主动触发的运行作废该示例，避免它迟到后覆盖草稿或再触发一次训练。
+  function runFromInputs() {
+    // 点运行 / 按快捷键 = 采用当前输入框内容；若示例请求还在飞，以当前输入为准，
+    // 该示例点击作废（不得迟到覆盖草稿，也不得再触发一次训练）。
+    state.sampleSeq += 1;
+    state.inputRev += 1;
+    return runExperiment();
+  }
+
+  // ------------------------------------------------------------------ events
+  els.runBtn.addEventListener("click", runFromInputs);
+  els.sampleBtn.addEventListener("click", () => fillSample("sample"));
+  els.overcapBtn.addEventListener("click", async () => {
+    // 超限示例：等示例完整回包后，再用示例快照提交一次；
+    // 取不到 / 期间用户已提交或清空，就不提交。
+    const filled = await fillSample("overcap");
+    if (filled === null) return;
+    await runExperiment(filled);
+  });
+  els.clearBtn.addEventListener("click", () => {
+    // 清空：同时作废等待中的训练回包与示例回包。
+    state.sampleSeq += 1;
+    state.inputRev += 1;
+    cancelPending();
+    clearAll();
     els.text.focus();
   });
   els.text.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") runExperiment();
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runFromInputs();
+    }
+  });
+  // 用户一旦修改输入或参数，就视为新草稿：迟到的示例回包不再覆盖它。
+  [els.text, els.cap, els.vocab, els.lr, els.seed].forEach((el) => {
+    el.addEventListener("input", () => {
+      state.sampleSeq += 1;
+      state.inputRev += 1;
+    });
   });
 
-  // 打开页面即载入内置混合示例并自动运行，首屏即可看到完整对照。
+  // 打开页面即载入内置混合示例并自动试跑一次，首屏即可看到完整对照。
+  // 若用户在示例返回前已改输入 / 点过其他示例 / 点清空，迟到的首屏示例直接作废：
+  // 不覆盖草稿，也不再自动跑。
+  const bootRev = state.inputRev;
+  const bootSeq = state.sampleSeq;
   fetchExample()
     .then((data) => {
+      if (state.inputRev !== bootRev || state.sampleSeq !== bootSeq) return;
+      if (!isCompleteSample(data && data.sample)) {
+        showAlert("示例数据不完整；已保留当前输入草稿。", "error");
+        return;
+      }
       applySample(data.sample);
-      return runExperiment();
+      state.sampleSeq += 1; // 首屏示例已回填，后续运行视为“当前输入”
+      markInputChanged();
+      return runExperiment({ seq: state.sampleSeq, payload: samplePayload(data.sample) });
     })
-    .catch((err) => showAlert(`加载示例失败：${err.message}`, "error"));
+    .catch((err) => {
+      if (state.inputRev !== bootRev || state.sampleSeq !== bootSeq) return;
+      showAlert(`加载示例失败：${err.message}；已保留当前输入草稿。`, "error");
+    });
 })();
